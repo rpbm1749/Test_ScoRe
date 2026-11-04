@@ -138,7 +138,7 @@ STEPS:
 2. ...
 KNOWN: <REPL variables and facts the executor needs, e.g. `spotify_access_token` holds a valid token>
 SUCCESS CHECK: <how the executor can tell the subgoal is done>
-HAND BACK IF: <conditions under which it should stop early and return control to you>
+HAND BACK IF: <conditions under which it should stop early and return control to you>{retrieval_note}
 
 How to orchestrate:
 1. Investigate, then plan. At the start, use your own step to learn how the task can be done: in ONE
@@ -269,7 +269,7 @@ the whole task is done, reply HANDBACK: task done, and include the final answer 
 
 Planner's instructions:
 {instructions}
-{notes_section}
+{notes_section}{context_section}
 === Variables that exist in the REPL right now ===
 {state}
 
@@ -353,3 +353,38 @@ REJECTED = """\
 Not executed: this code would fail or silently do the wrong thing.
 {problem}
 Fix it and call execute_python again (this didn't use up a step)."""
+
+
+# --------------------------------------------------------------------------- retrieval (score/memory.py)
+PLANNER_RETRIEVAL_NOTE = """
+
+Variables: the executor is shown only the REPL variables your instructions name or that match the
+subgoal, so name every variable it needs (under KNOWN). When your own step stores a result, describe
+it with an end-of-line comment, e.g. `songs = ...  # every song in the user's playlists`."""
+
+EXECUTOR_VARS_NOTE = """
+Only the variables selected for this subgoal are listed below. When you store a result, add a short
+end-of-line comment describing it, e.g. `msgs = ...  # texts with the payer`."""
+
+# Experimental extras (retrieval.context_chunks): earlier context from what the models wrote.
+PLANNER_RETRIEVAL_NOTE_CONTEXT = """
+CONTEXT NEEDED: <optional: what the executor will need from earlier in the task, in a few words>
+
+The orchestrator gives the executor the variables and earlier context that match your instructions
+(and anything under CONTEXT NEEDED), so name the variables and facts it needs. When your own step
+stores a result, describe it with an end-of-line comment, e.g. `songs = ...  # every song in the
+user's playlists`; the description is how it gets found later."""
+
+EXECUTOR_CONTEXT_SECTION = """
+=== Earlier context the orchestrator selected for this task (most relevant to your instructions) ===
+{chunks}
+
+Notes on context:
+- The variables below were selected for your task. All variables: {all_names}. Print any of them to
+  see more. Results that a step only printed are kept as `stepN_output`.
+- Need something else from earlier in the task? Call search_context(query); it doesn't use a step.
+- When you store a result, describe it with an end-of-line comment, e.g. `msgs = ...  # all texts
+  with the payer`. The description is how it gets found later.
+"""
+
+SEARCH_LIMIT = "Search limit reached for this window. Continue with execute_python or HANDBACK."

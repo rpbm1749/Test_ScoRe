@@ -90,6 +90,25 @@ def window_stats(windows: list[dict]) -> dict:
         "pct_declared": round(sum(1 for w in windows if w.get("k_source") == "declared") / n, 3),
         "pct_stale": round(sum(1 for w in windows if w.get("stale_instructions")) / n, 3),
         "budget_exhausted_windows": sum(1 for w in windows if str(w.get("handback_reason", "")).startswith("budget_exhausted")),
+        **retrieval_stats(windows),
+    }
+
+
+def retrieval_stats(windows: list[dict]) -> dict:
+    """Per-task retrieval statistics (empty when retrieval was off)."""
+    rw = [w["retrieval"] for w in windows if w.get("retrieval")]
+    if not rw:
+        return {}
+    sent = sum(len(r.get("vars_sent", [])) for r in rw)
+    used = sum(len(set(r.get("vars_used", [])) & set(r.get("vars_sent", []))) for r in rw)
+    return {
+        "avg_vars_sent": round(sent / len(rw), 2),
+        "avg_vars_available": round(sum(r.get("vars_available", 0) for r in rw) / len(rw), 2),
+        "avg_chunks_sent": round(sum(len(r.get("chunks_sent", [])) for r in rw) / len(rw), 2),
+        "pct_sent_vars_used": round(used / sent, 3) if sent else 0.0,
+        "used_not_sent": sum(len(r.get("vars_used_not_sent", [])) for r in rw),
+        "searches": sum(len(r.get("searches", [])) for r in rw),
+        "embeddings_used": all(r.get("embeddings_used") for r in rw),
     }
 
 
@@ -105,6 +124,7 @@ def summarise(task_id: str, mode: str, k: int | None, end_reason: str, traj_d: d
         "k": k,
         "planner_view": traj_d.get("planner_view"),
         "dynamic_k": traj_d.get("dynamic_k"),
+        "retrieval": traj_d.get("retrieval"),
         "success": evaluation.get("success", False),
         "pass_percentage": evaluation.get("pass_percentage", 0.0),
         "eval_error": evaluation.get("eval_error"),
@@ -117,6 +137,9 @@ def summarise(task_id: str, mode: str, k: int | None, end_reason: str, traj_d: d
         "rejections": len(traj_d.get("rejections", [])),
         **window_stats(traj_d.get("windows", [])),
     }
+    if "embedder" in usage:   # retrieval's embedding calls (not part of frontier or cheap usage)
+        row["embed_calls"] = usage["embedder"].get("calls", 0)
+        row["embed_tokens"] = usage["embedder"].get("prompt_tokens", 0)
     for prefix, u in (("frontier", fu), ("cheap", cu)):
         for key in (
             "calls", "estimated_calls", "trimmed_calls", "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
@@ -131,6 +154,7 @@ def main() -> None:
     ap.add_argument("--mode", required=True, choices=["frontier", "executor", "score"])
     ap.add_argument("--run-name", required=True, help="folder name under runs/")
     ap.add_argument("--k", type=int, help="score mode: k_default (the fixed k with --static-k, else the fallback when the planner declares none)")
+    ap.add_argument("--retrieval", action="store_true", help="score mode: build executor briefings with the per-task retriever (score/memory.py)")
     ap.add_argument("--static-k", action="store_true", help="score mode: ignore the planner's EXECUTOR_STEPS and always grant k_default")
     ap.add_argument("--view", choices=["notes", "full"], help="planner view (score mode); overrides config")
     ap.add_argument("--config", default="config.yaml")
@@ -150,6 +174,8 @@ def main() -> None:
         cfg["score"]["planner_view"] = args.view
     if args.static_k:
         cfg["score"]["dynamic_k"] = False
+    if args.retrieval:
+        cfg.setdefault("retrieval", {})["enabled"] = True
     verbose = not args.quiet
 
     k = int(cfg["score"].get("k_default", cfg["score"].get("k", 3))) if args.mode == "score" else None
@@ -222,7 +248,8 @@ def main() -> None:
         traj_d = traj.to_dict()
         traj_d.update({"end_reason": end_reason, "error": error, "evaluation": evaluation, **extra,
                        "planner_view": cfg["score"].get("planner_view", "full") if args.mode == "score" else None,
-                       "dynamic_k": dynamic_k})
+                       "dynamic_k": dynamic_k,
+                       "retrieval": bool((cfg.get("retrieval") or {}).get("enabled")) if args.mode == "score" else None})
         (out_dir / f"{task_id}.json").write_text(json.dumps(traj_d, indent=1), encoding="utf-8")
         row = summarise(task_id, args.mode, k, end_reason, traj_d, evaluation, error)
         with open(results_path, "a", encoding="utf-8") as f:
@@ -236,10 +263,14 @@ def main() -> None:
         if args.mode == "score":
             print(f"     windows={row['windows']} avg_granted_k={row['avg_granted_k']} avg_used={row['avg_used_steps']} "
                   f"declared={row['pct_declared']:.0%} stale={row['pct_stale']:.0%}")
+            if row.get("avg_vars_sent") is not None:
+                print(f"     retrieval: vars sent {row['avg_vars_sent']} of {row['avg_vars_available']} avg, "
+                      f"{row['pct_sent_vars_used']:.0%} of sent used, {row['used_not_sent']} used but not sent, "
+                      f"chunks {row['avg_chunks_sent']} avg, searches {row['searches']}, embeddings {row['embeddings_used']}")
         time.sleep(0.5)
 
     print("\nDone. Summarise with: python summarize.py")
 
 
 if __name__ == "__main__":
-    main()
+    main()

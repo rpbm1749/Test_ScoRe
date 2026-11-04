@@ -74,6 +74,26 @@ score:
   allow_early_handback: true             # executor may reply "HANDBACK: <reason>" before k steps
   handback_on_consecutive_errors: 3      # hand back after this many failed executions in a row (0 = never)
 
+# Retrieval (score/memory.py): the executor's briefing lists only the variables selected for its
+# subgoal (named in the instructions, or matching them) instead of all of them; everything else is as
+# in v7. Off by default, so runs reproduce v7 exactly; turn on with --retrieval.
+# The memory only holds what the current task produced; nothing is kept between tasks.
+retrieval:
+  enabled: false
+  context_chunks: false       # experimental: also send earlier context (what the models wrote, errors)
+  search_tool: false          # experimental: give the executor a search_context tool
+  embed_provider: nvidia
+  embed_model: nvidia/nemotron-3-embed-1b   # null = exact + keyword matching only
+  embed_rpm: 10
+  min_similarity: 0.10        # cosine; calibrated on this model: related ~0.24, unrelated ~0.06
+  lexical_min: 0.12           # keyword-overlap score for a match without embeddings
+  relative_cutoff: 0.6        # a context chunk must also score >= this fraction of the best match
+  max_context_chars: 6000     # budget for selected variables + earlier context in one briefing
+  max_vars: 25
+  max_errors: 4               # most recent errors always included
+  auto_capture: true          # keep print-only results as stepN_output variables
+  max_searches_per_window: 3  # search_context calls the executor may make per window
+
 run:
   max_steps: 50               # environment steps (code executions) per task, all modes
   max_output_chars: 4000      # tool outputs longer than this are cut to head + tail, all modes

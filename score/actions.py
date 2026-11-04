@@ -68,6 +68,25 @@ PLANNER_TOOLS: list[dict[str, Any]] = [{
 
 
 FETCH_TOOL_NAME = "get_step_output"
+SEARCH_TOOL_NAME = "search_context"
+
+# Retrieval (score/memory.py): the executor can search this task's variables and earlier context.
+SEARCH_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": SEARCH_TOOL_NAME,
+        "description": (
+            "Search this task's variables and earlier context (what the planner and executor wrote, earlier "
+            "code and errors) for something you need. Doesn't run anything and doesn't use a step."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "What you are looking for, in a few words."}},
+            "required": ["query"],
+        },
+    },
+}
+EXECUTOR_RETRIEVAL_TOOLS: list[dict[str, Any]] = [TOOLS[0], SEARCH_TOOL]
 
 # Notes view: the planner's tool also carries its progress notes, and it can re-read any old output.
 PLANNER_NOTES_TOOLS: list[dict[str, Any]] = [
@@ -177,4 +196,4 @@ def planner_instructions(res: ChatResult, act: Action) -> str | None:
 
 def planner_notes(act: Action) -> str | None:
     notes = act.arguments.get("progress_notes")
-    return notes.strip() if isinstance(notes, str) and notes.strip() else None
+    return notes.strip() if isinstance(notes, str) and notes.strip() else None

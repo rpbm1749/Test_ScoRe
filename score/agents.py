@@ -15,7 +15,9 @@ from typing import Any
 
 from . import prompts as P
 from .actions import (
+    EXECUTOR_RETRIEVAL_TOOLS,
     FETCH_TOOL_NAME,
+    SEARCH_TOOL_NAME,
     PLANNER_NOTES_TOOLS,
     PLANNER_TOOLS,
     TOOLS,
@@ -27,6 +29,7 @@ from .actions import (
 )
 from .context import validate_step
 from .llm import LLMClient
+from .memory import build_memory, names_loaded
 from .parsing import (
     calls_complete_task,
     declared_k,
@@ -199,6 +202,7 @@ def _planner_turn(
     gstate.shared.record_step(env, code, output)
     shown = truncate(output, max_chars)
     traj.add_step(StepRecord(env.steps, "planner", window, act.thought, code, output, shown, is_error_output(output)))
+    _remember_step(gstate, env, "planner", window, act.thought, code, output)
     _log(verbose, f"  step {env.steps:>2} [planner  w{window}] {_short(code)}{'  -> ERROR' if is_error_output(output) else ''}")
     in_tool = act.via_tool
     if in_tool:
@@ -207,6 +211,19 @@ def _planner_turn(
         instructions = _ask_for_instructions(planner, gstate, traj, window, in_tool, shown, verbose)
         in_tool = True  # the step's output is now earlier in the conversation either way
     return instructions, code, shown, in_tool, None
+
+
+def _remember_step(gstate: GlobalState, env: Any, actor: str, window: int | None, thought: str, code: str, output: str) -> None:
+    """Retrieval: store what this step wrote and keep variable descriptions current."""
+    if gstate.memory is None:
+        return
+    gstate.memory.record_step(env, env.steps, actor, window, thought, code, output, is_error_output(output))
+
+
+def _retrieval_note(gstate: GlobalState) -> str:
+    if gstate.memory is None:
+        return ""
+    return P.PLANNER_RETRIEVAL_NOTE_CONTEXT if gstate.memory.context_chunks else P.PLANNER_RETRIEVAL_NOTE
 
 
 def _planner_tools(gstate: GlobalState) -> list[dict[str, Any]]:
@@ -264,8 +281,23 @@ def _executor_window(
     err_limit = score_cfg.get("handback_on_consecutive_errors") or 0
     allow_early = score_cfg.get("allow_early_handback", True)
     max_rejects = int(cfg["run"].get("max_rejections_in_a_row", 3))
-    rejects = 0
+    rejects = searches = 0
+    memory = gstate.memory
+    max_searches = int((cfg.get("retrieval") or {}).get("max_searches_per_window", 3))
 
+    state_text, context_section = gstate.shared.state_text(env), ""
+    if memory is not None:
+        pk = memory.select(lstate.instructions, env, exclude_text=lstate.instructions)
+        state_text = pk.var_text
+        names = memory.all_var_names(env)
+        if memory.context_chunks:
+            context_section = P.EXECUTOR_CONTEXT_SECTION.format(chunks=pk.chunk_text, all_names=", ".join(names) or "(none yet)")
+        else:
+            context_section = P.EXECUTOR_VARS_NOTE
+        lstate.retrieval = {**pk.log(), "searches": [], "vars_existing": names}
+        _log(verbose, f"  [retrieval w{lstate.window}] sent {len(pk.var_names)} of {len(names)} variables"
+                      f"{f', {len(pk.chunks)} context chunks' if memory.context_chunks else ''}"
+                      f"{'' if pk.embeddings_used else ' (keyword matching only)'}")
     lstate.messages = [{
         "role": "user",
         "content": P.EXECUTOR_PROMPT.format(
@@ -276,10 +308,12 @@ def _executor_window(
             planner_code=lstate.planner_code or "# (no step)",
             planner_output=lstate.planner_output,
             notes_section=(P.EXECUTOR_NOTES_SECTION.format(notes=gstate.notes) if gstate.notes else ""),
-            state=gstate.shared.state_text(env),
+            context_section=context_section,
+            state=state_text,
             reference=gstate.shared.reference_text(),
         ),
     }]
+    tools = EXECUTOR_RETRIEVAL_TOOLS if (memory is not None and memory.search_tool) else TOOLS
     no_code = 0
     while lstate.steps_taken < k:
         if env.completed():
@@ -287,8 +321,24 @@ def _executor_window(
         if env.steps >= env.max_steps - 1:
             # The last environment step is always kept for the planner.
             return "step_budget_reserved_for_planner"
-        res = executor.chat(lstate.messages, tools=TOOLS)
+        res = executor.chat(lstate.messages, tools=tools)
         act = parse_action(res)
+        if memory is not None and memory.search_tool and act.via_tool and act.tool_name == SEARCH_TOOL_NAME:
+            # A search doesn't use an environment step. (Check this before reading code: the
+            # search query would otherwise be taken for code.)
+            searches += 1
+            query = str(act.arguments.get("query", "")).strip()
+            reply = memory.search(query, env) if searches <= max_searches and query else P.SEARCH_LIMIT
+            traj.add_call("executor", res.usage, lstate.window, produced_code=False, note=f"search:{query[:80]}",
+                          reasoning=res.reasoning)
+            lstate.messages.append(act.assistant_message)
+            lstate.messages.extend(observation_messages(act, reply))
+            if lstate.retrieval is not None:
+                lstate.retrieval["searches"].append(query)
+            _log(verbose, f"  [executor w{lstate.window}] searched context: {query[:80]}")
+            if searches > max_searches + 2:
+                return "executor_no_code"
+            continue
         code = act.code
         handback = extract_handback(res.content) if (allow_early and not code) else None
         traj.add_call("executor", res.usage, lstate.window, produced_code=bool(code),
@@ -320,6 +370,7 @@ def _executor_window(
         err = is_error_output(output)
         rec = StepRecord(env.steps, "executor", lstate.window, act.thought, code, output, shown, err)
         traj.add_step(rec)
+        _remember_step(gstate, env, "executor", lstate.window, act.thought, code, output)
         lstate.step_records.append(rec)
         lstate.steps_taken += 1
         _log(verbose, f"  step {env.steps:>2} [executor w{lstate.window}] {_short(code)}{'  -> ERROR' if err else ''}")
@@ -377,7 +428,8 @@ def _since_last_turn(lstate: LocalState, planner_step: int | None, reason: str, 
 
 def _notes_view_messages(gstate: GlobalState, traj: Trajectory, k: int, k_min: int, k_max: int, env: Any) -> list[dict[str, str]]:
     """Notes view: build the planner's whole prompt from scratch for this turn."""
-    head = P.PLANNER_PROMPT.format(guide=P.APPWORLD_GUIDE, k=k, k_min=k_min, k_max=k_max, task_line=gstate.task_line)
+    head = P.PLANNER_PROMPT.format(guide=P.APPWORLD_GUIDE, k=k, k_min=k_min, k_max=k_max, task_line=gstate.task_line,
+                                   retrieval_note=_retrieval_note(gstate))
     turn = P.PLANNER_NOTES_TURN.format(
         notes=gstate.notes or "(none yet)",
         step_log=_step_log(traj),
@@ -400,6 +452,8 @@ def run_score(env: Any, planner: LLMClient, executor: LLMClient, cfg: dict[str, 
     gstate.view = str(score_cfg.get("planner_view", "full"))
     if gstate.view not in ("full", "notes"):
         raise ValueError(f"score.planner_view must be 'full' or 'notes', not {gstate.view!r}")
+    # Retrieval: a fresh memory for this task only (nothing is kept between tasks).
+    gstate.memory = build_memory(cfg, on_usage=lambda u: traj.add_call("embedder", u, None, False, "embed"))
     gstate.planner_messages = [{
         "role": "user",
         "content": P.PLANNER_PROMPT.format(
@@ -408,6 +462,7 @@ def run_score(env: Any, planner: LLMClient, executor: LLMClient, cfg: dict[str, 
             k_min=k_min,
             k_max=k_max,
             task_line=gstate.task_line,
+            retrieval_note=_retrieval_note(gstate),
         ) + "\n\n" + P.PLANNER_FIRST_TURN_NOTE,
     }]
 
@@ -432,6 +487,7 @@ def _windows_info(gstate: GlobalState) -> dict:
                 "declared_k": w.declared_k,
                 "k_source": w.k_source,
                 "stale_instructions": w.stale_instructions,
+                **({"retrieval": w.retrieval} if w.retrieval is not None else {}),
             }
             for w in gstate.windows
         ]
@@ -469,6 +525,8 @@ def _score_loop(env, planner, executor, cfg, verbose, k_default, k_min, k_max, d
             break
 
         gstate.shared.record_text(env, last_instructions)   # look up every API the instructions name
+        if gstate.memory is not None and instructions:
+            gstate.memory.record_text("instructions", instructions, window, "planner")
 
         # Resolve this window's executor budget.
         raw_k = declared_k(last_instructions)
@@ -488,9 +546,22 @@ def _score_loop(env, planner, executor, cfg, verbose, k_default, k_min, k_max, d
             reason = "k=0 (no executor)"
         wrec.executor_steps = [s.step for s in lstate.step_records]
         wrec.handback_reason = reason
+        if gstate.memory is not None:
+            if reason.startswith("executor_handback:"):
+                gstate.memory.record_text("handback", reason.split(":", 1)[1], window, "executor")
+            if lstate.retrieval is not None:
+                used: set[str] = set()
+                for s in lstate.step_records:
+                    used |= names_loaded(s.code)
+                existing = set(lstate.retrieval.pop("vars_existing", []))   # variables that existed when it started
+                sent = set(lstate.retrieval["vars_sent"])
+                lstate.retrieval["vars_available"] = len(existing)
+                lstate.retrieval["vars_used"] = sorted(used & existing)
+                lstate.retrieval["vars_used_not_sent"] = sorted((used & existing) - sent)
+                wrec.retrieval = lstate.retrieval
         if gstate.view == "notes":
             gstate.since_last_turn = _since_last_turn(lstate, wrec.planner_step, reason, env)
         else:
             gstate.planner_messages.append({"role": "user", "content": _planner_update_message(lstate, p_output, in_tool, reason, env)})
 
-    return end_reason
+    return end_reason

@@ -330,14 +330,22 @@ def catalog_reference_for_text(text: str, catalog: ApiCatalog | None) -> list[tu
     return out
 
 
-def summarize_namespace(ns: dict[str, Any], baseline: set[str], max_vars: int = 40, max_repr: int = 100) -> str:
-    """Variables the agents created, with type and a short value preview."""
-    lines = []
+def agent_variables(ns: dict[str, Any], baseline: set[str]) -> dict[str, Any]:
+    """The variables the agents created (not imports, functions, private names or `apis`)."""
+    out = {}
     for name, val in ns.items():
         if name.startswith("_") or name in baseline or name in PROTECTED_NAMES:
             continue
         if isinstance(val, (types.ModuleType, types.FunctionType, types.BuiltinFunctionType, type)):
             continue
+        out[name] = val
+    return out
+
+
+def summarize_namespace(ns: dict[str, Any], baseline: set[str], max_vars: int = 40, max_repr: int = 100) -> str:
+    """Variables the agents created, with type and a short value preview."""
+    lines = []
+    for name, val in agent_variables(ns, baseline).items():
         try:
             r = repr(val)
         except Exception:
@@ -381,6 +389,17 @@ class AppWorldEnv:
     def state_summary(self) -> str:
         shell = getattr(self.world, "shell", None)
         return summarize_namespace(shell.user_ns, self._baseline) if shell is not None else ""
+
+    def state_items(self) -> dict[str, Any]:
+        """Retrieval hook (score/memory.py): the agents' variables, by name."""
+        shell = getattr(self.world, "shell", None)
+        return agent_variables(shell.user_ns, self._baseline) if shell is not None else {}
+
+    def capture_output(self, name: str, value: Any) -> None:
+        """Retrieval hook: keep a printed-only result as a variable, so no app data is lost."""
+        shell = getattr(self.world, "shell", None)
+        if shell is not None and name not in PROTECTED_NAMES:
+            shell.user_ns[name] = value
 
     def reference_from_step(self, code: str, output: str) -> list[tuple[str, str]]:
         # From the catalog for everything the code calls or looks up (works even if the step failed),

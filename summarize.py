@@ -127,6 +127,13 @@ def main() -> None:
             "pct_declared": round(sum(r.get("pct_declared", 0) for r in rows) / n, 3),
             "pct_stale": round(sum(r.get("pct_stale", 0) for r in rows) / n, 3),
         }
+        if any(r.get("retrieval") for r in rows):
+            row["retrieval"] = True
+            row["avg_vars_sent"] = round(sum(r.get("avg_vars_sent", 0) for r in rows) / n, 2)
+            row["avg_chunks_sent"] = round(sum(r.get("avg_chunks_sent", 0) for r in rows) / n, 2)
+            row["pct_sent_vars_used"] = round(sum(r.get("pct_sent_vars_used", 0) for r in rows) / n, 3)
+            row["used_not_sent"] = sum(r.get("used_not_sent", 0) for r in rows)
+            row["searches"] = sum(r.get("searches", 0) for r in rows)
         row["avg_reasoning_tokens"] = round(sum(r.get("frontier_reasoning_tokens", 0) + r.get("cheap_reasoning_tokens", 0) for r in rows) / n)
         row["avg_groq_hw_s"] = round(sum(hw_time(r) for r in rows) / n, 3)
         row["avg_groq_queue_s"] = round(sum(r.get("frontier_queue_time_s", 0) + r.get("cheap_queue_time_s", 0) for r in rows) / n, 3)

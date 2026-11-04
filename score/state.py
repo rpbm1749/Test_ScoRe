@@ -55,6 +55,8 @@ class WindowRecord:
     declared_k: int | None = None     # raw EXECUTOR_STEPS the planner wrote (before clamping), if any
     k_source: str = ""                # "declared" | "default" (planner gave none) | "static" (dynamic off)
     stale_instructions: bool = False  # planner gave no new instructions; the previous block was reused
+    # Retrieval (score/memory.py), when enabled: what the executor was given and what it used
+    retrieval: dict[str, Any] | None = None
 
 
 @dataclass
@@ -69,6 +71,7 @@ class GlobalState:
     notes: str = ""
     since_last_turn: str = ""         # notes view: what happened since the planner's last turn
     shared: SharedContext = field(default_factory=SharedContext)   # state + reference built by the orchestrator
+    memory: Any = None                # TaskMemory when retrieval is enabled (one per task, never saved)
 
 
 @dataclass
@@ -83,6 +86,7 @@ class LocalState:
     step_records: list[StepRecord] = field(default_factory=list)
     proposed_final_code: str = ""       # executor's complete_task call, passed to the planner unexecuted
     proposed_final_thought: str = ""
+    retrieval: dict[str, Any] | None = None   # retrieval log for this window (vars/chunks sent, searches)
 
 
 class Trajectory:
@@ -122,4 +126,4 @@ class Trajectory:
             "steps": [asdict(s) for s in self.steps],
             "calls": [asdict(c) for c in self.calls],
             "rejections": self.rejections,
-        }
+        }
