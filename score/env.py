@@ -318,11 +318,20 @@ def catalog_reference_for_code(code: str, catalog: ApiCatalog | None) -> list[tu
 _APP_API_MENTION = re.compile(r"\b([a-z][a-z_]*)\.([a-z][a-z_0-9]*)\b")
 
 
+_LOOKUP_LINE = re.compile(r"^\s*\**\s*LOOKUP\s*\**\s*:\s*(.*)$", re.IGNORECASE | re.MULTILINE)
+
+
 def catalog_reference_for_text(text: str, catalog: ApiCatalog | None) -> list[tuple[str, str]]:
-    """Reference entries for every `app.api` named in free text (e.g. the planner's instructions)."""
+    """Reference entries for every `app.api` named in free text (e.g. the planner's instructions), and
+    the API list of every app named on a `LOOKUP:` line (delegate-only planner mode)."""
     if catalog is None or not text:
         return []
     out, seen = [], set()
+    for line in _LOOKUP_LINE.findall(text):
+        for word in re.findall(r"[a-z][a-z_]*(?:\.[a-z][a-z_0-9]*)?", line.lower()):
+            if "." not in word and word in catalog.docs and ("apis", word) not in seen:
+                seen.add(("apis", word))
+                out.append((f"apis:{word}", f"{word} APIs: {', '.join(catalog.apis(word))}"))
     for app, api in _APP_API_MENTION.findall(text):
         if (app, api) not in seen and catalog.doc(app, api):
             seen.add((app, api))
@@ -342,6 +351,66 @@ def agent_variables(ns: dict[str, Any], baseline: set[str]) -> dict[str, Any]:
     return out
 
 
+PAGE_NOTE = (
+    "\n[Orchestrator note: {api} returns results in pages (page_limit {limit}). {what} "
+    "If you need every result, loop over page_index = 0, 1, 2, ... until a page comes back empty.]"
+)
+_LOOPS = (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def pagination_notes(code: str, catalog: ApiCatalog | None, namespace: dict[str, Any]) -> str:
+    """Notes for calls to paginated APIs (their docs have a `page_index` parameter) that fetched only
+    one page: not inside a loop that varies page_index. Read from the API's own documentation, so it
+    applies to any paginated endpoint. When the result was stored in a variable, a note is added only
+    if that variable holds a full page (fewer items than page_limit means that was the last page).
+    A hint, never a block: sometimes one page is all that's wanted."""
+    if catalog is None:
+        return ""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return ""
+    parents: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+    assigned = {
+        id(node.value): node.targets[0].id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+        and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+    }
+    notes, seen = [], set()
+    for app, api, call in _api_calls(tree):
+        doc = catalog.doc(app, api)
+        params = {p.get("name"): p for p in (doc or {}).get("parameters") or []}
+        if "page_index" not in params or (app, api) in seen:
+            continue
+        kw = {k.arg: k.value for k in call.keywords if k.arg}
+        in_loop, node = False, parents.get(id(call))
+        while node is not None:
+            if isinstance(node, _LOOPS):
+                in_loop = True
+                break
+            node = parents.get(id(node))
+        page_index = kw.get("page_index")
+        if in_loop and page_index is not None and not isinstance(page_index, ast.Constant):
+            continue  # pages through the results properly
+        limit_node = kw.get("page_limit")
+        limit = limit_node.value if isinstance(limit_node, ast.Constant) else (params.get("page_limit") or {}).get("default")
+        name = assigned.get(id(call))
+        value = namespace.get(name) if name else None
+        if isinstance(value, list) and isinstance(limit, int):
+            if len(value) < limit:
+                continue  # a partial page: that was the last one
+            what = f"`{name}` holds {len(value)} items, a full page, so more results probably exist."
+        else:
+            what = "This step fetched only one page."
+        seen.add((app, api))
+        notes.append(PAGE_NOTE.format(api=f"{app}.{api}", limit=limit, what=what))
+    return "".join(notes)
+
+
 def summarize_namespace(ns: dict[str, Any], baseline: set[str], max_vars: int = 40, max_repr: int = 100) -> str:
     """Variables the agents created, with type and a short value preview."""
     lines = []
@@ -359,12 +428,13 @@ def summarize_namespace(ns: dict[str, Any], baseline: set[str], max_vars: int = 
 
 
 class AppWorldEnv:
-    def __init__(self, task_id: str, experiment_name: str, max_steps: int) -> None:
+    def __init__(self, task_id: str, experiment_name: str, max_steps: int, pagination_hint: bool = True) -> None:
         from appworld import AppWorld  # imported lazily so tests run without AppWorld data
 
         self.task_id = task_id
         self.max_steps = max_steps
         self.steps = 0
+        self.pagination_hint = pagination_hint   # see pagination_notes(); every mode gets the same hint
         # max_interactions is a hard backstop inside AppWorld; our own max_steps is the real budget.
         self.world = AppWorld(
             task_id=task_id,
@@ -424,7 +494,11 @@ class AppWorldEnv:
             timed_out, output = run_with_timeout(self.world.execute, code)
             if timed_out:
                 output = TIMEOUT_MESSAGE
-        return output + self._guard()
+        output += self._guard()
+        if getattr(self, "pagination_hint", True) and not output.lstrip().startswith("Execution failed"):
+            shell = getattr(self.world, "shell", None)
+            output += pagination_notes(code, getattr(self, "catalog", None), shell.user_ns if shell is not None else {})
+        return output
 
     def _guard(self) -> str:
         shell = getattr(self.world, "shell", None)

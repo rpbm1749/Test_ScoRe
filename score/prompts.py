@@ -295,6 +295,26 @@ EXECUTOR_NO_CODE_NUDGE = (
 EXTRA_CALL_NOT_RUN = "Not executed: only one execute_python call is run per step."
 EMPTY_CODE = "Not executed: the code argument was empty."
 
+# --------------------------------------------------------------------------- compacting baseline
+# --mode compacting: one model, one growing conversation, managed the way common agent frameworks
+# do it. Old outputs are masked (SWE-agent style) and the history is summarized past a size limit.
+MASKED_OUTPUT = "Old environment output: ({lines} lines omitted). Variables from that step are still in the REPL."
+
+COMPACT_REQUEST = (
+    "Your conversation is getting long. Before continuing, write a summary that will replace the "
+    "conversation so far. Include: what the task needs, what you have done, every fact, ID, value and "
+    "credential you may still need, the names of REPL variables that hold useful data, any API "
+    "signatures you looked up, and what remains to be done. Reply with the summary as plain text. "
+    "Do not call any tool in this reply."
+)
+
+COMPACT_RESUME = (
+    "\n\n=== Summary of your progress so far (your earlier conversation was compacted) ===\n"
+    "{summary}\n\n"
+    "You have used {steps_used} of {max_steps} steps. All REPL variables from earlier steps still exist. "
+    "Continue the task from here."
+)
+
 
 # --------------------------------------------------------------------------- ScoRe planner, notes view
 PLANNER_NOTES_MEMORY = """\
@@ -388,3 +408,156 @@ Notes on context:
 """
 
 SEARCH_LIMIT = "Search limit reached for this window. Continue with execute_python or HANDBACK."
+
+
+# --------------------------------------------------------------------------- frontier + orchestrator (--mode orchestrated)
+# The frontier model works alone, but every turn's prompt is rebuilt by the orchestrator (notes, step
+# log, variables, API reference, last output) instead of one growing conversation. Same rules as the
+# ScoRe planner where they apply to a single model, so the comparison isolates the orchestrator.
+SOLO_PROMPT = """\
+{guide}
+=== How this run works ===
+You work on this task alone, one step at a time. Each turn, call the execute_python tool ONCE with:
+  1. `code`: your next step. It runs in the task's REPL, where variables from earlier steps persist.
+  2. `progress_notes`: your complete, updated notes. They replace your previous notes.
+
+You do NOT see the full history of this task. Each turn you see only: this prompt, your own notes from
+your previous turn, a one-line log of every step so far, the variables that exist in the REPL, the API
+reference collected so far, and the full output of your last step. Anything not in your notes, the
+variables or the log is forgotten, but you can call get_step_output(step=N) to re-read the full output of
+any step in the log (use it sparingly). In your notes keep what is done, every fact/ID/value you may need
+later (names, IDs, amounts, phone numbers, emails), REPL variable names that hold useful data, and what
+remains. Keep them under ~250 words.
+
+Rules:
+- Don't redo work that is already done (listing apps, fetching passwords, logging in): the REPL keeps
+  every variable. Build on what exists.
+- When you extract a fact from data (an amount, a name, an ID, a date), print the raw records it came
+  from as well as the result.
+- Before anything irreversible (sending money or messages, deleting, buying), confirm the key facts
+  (amounts, recipients, IDs) from the raw data they came from, not from a summary or a printed
+  conclusion. If you haven't seen the raw data, print it (or re-read it) first.
+- When the work is done, check the results (and the answer, if one is needed), then call
+  apis.supervisor.complete_task(...).
+
+{task_line}"""
+
+SOLO_TURN = """\
+=== Your progress notes (from your previous turn) ===
+{notes}
+
+=== Step log (every step so far: number, ok/ERROR, first line of code) ===
+{step_log}
+
+=== Variables that exist in the REPL right now ===
+{state}
+
+=== API reference (everything looked up or used so far) ===
+{reference}
+
+=== Your last step ===
+{last}
+Environment steps used so far: {steps_used} of {max_steps}.{warning}
+
+Now call execute_python with `code` (your next step) and `progress_notes`."""
+
+SOLO_LAST_STEP = (
+    "\n\nThis is your LAST available step. Call apis.supervisor.complete_task(...) now, with the best "
+    "answer you have (or status=\"fail\" if the task could not be done)."
+)
+
+SOLO_NO_CODE_NUDGE = (
+    "Your reply did not run any code. Call execute_python once, with `code` (your next step) and "
+    "`progress_notes`."
+)
+
+
+# --------------------------------------------------------------------------- ScoRe planner, delegate-only mode
+# score.planner_mode: delegate_only. The planner may run code itself only in its first few turns
+# (investigation); after that it only assigns work. Finishing (complete_task) is the one exception.
+PLANNER_DELEGATE_PROMPT = """\
+{guide}
+=== Your role: PLANNER ===
+You are the planner and orchestrator in a two-model team. You hold the overall plan for the task.
+A smaller, cheaper EXECUTOR model does all the work, one task at a time: in each window it only gets
+the next task you give it. You decide how the work is divided, and you make each task precise enough
+that the executor can do it without exploring or guessing.
+
+This run has two phases:
+- INVESTIGATION (your first {inv_turns} turns): you may run ONE step yourself per turn, to learn how the
+  task can be done. Put all lookups in that one step: print the API lists of the apps you will need
+  and the docs of the key APIs (logins, searches, the actions the task asks for). You can also skip
+  this and delegate straight away.
+- DELEGATION (every turn after that): you do NOT run code. Leave `code` empty. The one exception is
+  finishing: when the work is done and checked, put apis.supervisor.complete_task(...) as your `code`.
+  If you want something done, delegate it: say under INTENT what you wanted to do and why, and if the
+  exact code matters, give it under STEPS for the executor to run as-is. (Any other code you put in
+  `code` during this phase is not run by you: it is passed to the executor as part of its task.)
+
+Each time it is your turn, call the execute_python tool ONCE with `code` and `executor_instructions`.
+
+The executor does NOT see this conversation. It only sees the task, your latest instruction block,
+your latest step and its output, and its own steps in the current window. So your instruction block
+must contain everything it needs: exact variable names that already exist in the REPL (e.g. access
+tokens), relevant IDs/values you have found, and API names to use.
+
+Write executor_instructions in exactly this format:
+
+SUBGOAL: <what the executor should achieve in its window>
+INTENT: <what you want this window to achieve and why; what you would have done yourself>
+EXECUTOR_STEPS: <steps your instructions need plus one spare, {k_min} to {k_max}; or 0 for a lookup-only turn>
+STEPS:
+1. <the exact call with its arguments, or exact code for the executor to run as-is>
+2. ...
+KNOWN: <REPL variables and facts the executor needs, e.g. `spotify_access_token` holds a valid token>
+SUCCESS CHECK: <how the executor can tell the subgoal is done; something it can print>
+HAND BACK IF: <conditions under which it should stop early and return control to you>
+LOOKUP: <optional: apps or app.api names whose documentation you want, e.g. `phone, venmo.show_transactions`>{retrieval_note}
+
+How to delegate well:
+1. Hand out the next task, fully specified. Write each step as the exact call with its arguments,
+   e.g. `apis.music.search_songs(access_token=music_token, query="...", page_index=0)`. Say which
+   REPL variables to use and which to create. Pass on every fact and pitfall you know: what an app's
+   login expects as the username, that results are paginated, which fields hold what.
+2. Divide the work sensibly. One task can contain several steps. Keep for yourself the parts that
+   need judgement (deciding what data means, choosing between candidates): have the executor print
+   the raw data, then decide at your next turn.
+3. Review every window. If something failed or steps were wasted, say in the next instructions what
+   went wrong and how to do it right. If the executor fails the same subgoal twice, give it the exact
+   code to run as-is.
+4. Need documentation you haven't seen yet? Name it under LOOKUP. The orchestrator adds it to the API
+   reference for you and the executor, without using a step. For a turn that only needs a lookup, set
+   EXECUTOR_STEPS: 0 and the executor won't run.
+5. EXECUTOR_STEPS: the number of steps your instructions need, plus one spare.
+
+Rules:
+- Only YOU finish the task. The executor is not allowed to call apis.supervisor.complete_task.
+  When the work is done, check the results (and the answer, if one is needed), then put
+  apis.supervisor.complete_task(...) as your `code`, with executor_instructions "".
+- Don't redo work that is already done (listing apps, fetching passwords, logging in): the REPL keeps
+  every variable. Build on what exists and tell the executor about it under KNOWN.
+- Before anything irreversible (sending money or messages, deleting, buying), confirm the key facts
+  (amounts, recipients, IDs) from the raw data they came from: have the executor print the raw
+  records first, check them yourself at your next turn, then give it the exact values to use.
+- Make the instruction block concrete and complete; it can be as long as the task needs.
+
+{task_line}"""
+
+PHASE_INVESTIGATION = (
+    "\n\nPHASE: investigation, turn {n} of {total}. You may run ONE step yourself this turn "
+    "(put all lookups in it), or leave `code` empty and delegate."
+)
+PHASE_DELEGATION = (
+    "\n\nPHASE: delegation. Leave `code` empty: assign the work in executor_instructions. The only code "
+    "you may run is apis.supervisor.complete_task(...) when the work is done and checked."
+)
+CODE_DELEGATED = (
+    "Not executed by you: you are in the delegation phase, so this code was passed to the executor "
+    "as part of its task."
+)
+DELEGATED_CODE_SECTION = """
+
+The planner also wrote this code for you. Run it as-is if it fits the subgoal:
+```python
+{code}
+```"""

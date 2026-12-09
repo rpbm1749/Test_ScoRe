@@ -71,6 +71,10 @@ score:
   #   full  - one growing conversation with every step's full output (the first version)
   planner_view: notes
   max_fetches_per_turn: 3                # notes view: get_step_output calls allowed per planner turn
+  # act (v7): the planner may run a step every turn. delegate_only: it runs code only in its first
+  # investigation_turns turns, then only assigns work (finishing with complete_task is the exception).
+  planner_mode: act                      # or pass --delegate-only
+  investigation_turns: 2
   allow_early_handback: true             # executor may reply "HANDBACK: <reason>" before k steps
   handback_on_consecutive_errors: 3      # hand back after this many failed executions in a row (0 = never)
 
@@ -99,6 +103,15 @@ run:
   max_output_chars: 4000      # tool outputs longer than this are cut to head + tail, all modes
   max_no_code_retries: 3      # replies without a code block before giving up
   max_rejections_in_a_row: 3  # steps the pre-execution check may stop in a row before code runs anyway
+  pagination_hint: true       # after a paginated API returns only one (full) page, say so in the output (all modes)
+
+# --mode compacting (industry-style baseline). These are the defaults; uncomment to change them.
+# keep_last_outputs: SWE-agent's published setting (older outputs become a one-line note).
+# compact_at_tokens: summarize the history once a call's prompt passes this. Production agents do this near
+# their context limit; it is scaled down here so it actually happens on a task of ~20 steps.
+# compacting:
+#   keep_last_outputs: 5
+#   compact_at_tokens: 8000
 
 tasks:
   file: tasks/dev_hard.txt    # made by select_tasks.py

@@ -40,6 +40,7 @@ class CallRecord:
     note: str
     usage: dict[str, Any]
     reasoning: str = ""       # the model's reasoning text, when the provider returns it
+    cache_prefix_est: int | None = None   # compacting mode: estimated prompt tokens shared with the previous call
 
 
 @dataclass
@@ -57,6 +58,10 @@ class WindowRecord:
     stale_instructions: bool = False  # planner gave no new instructions; the previous block was reused
     # Retrieval (score/memory.py), when enabled: what the executor was given and what it used
     retrieval: dict[str, Any] | None = None
+    # Delegate-only planner mode
+    phase: str = ""                   # "investigate" | "delegate" ("" in the default mode)
+    delegated_code: bool = False      # the planner wrote code in the delegation phase; passed to the executor
+    lookup: str = ""                  # the planner's LOOKUP line, if any
 
 
 @dataclass
@@ -72,6 +77,9 @@ class GlobalState:
     since_last_turn: str = ""         # notes view: what happened since the planner's last turn
     shared: SharedContext = field(default_factory=SharedContext)   # state + reference built by the orchestrator
     memory: Any = None                # TaskMemory when retrieval is enabled (one per task, never saved)
+    planner_mode: str = "act"         # "act" (v7: a step every turn) | "delegate_only" (see run_score)
+    investigation_turns: int = 2      # delegate_only: turns at the start in which the planner may run code
+    pending_delegated_code: str = ""  # delegate_only: code the planner wrote this turn, for the executor
 
 
 @dataclass

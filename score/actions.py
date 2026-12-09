@@ -197,3 +197,23 @@ def planner_instructions(res: ChatResult, act: Action) -> str | None:
 def planner_notes(act: Action) -> str | None:
     notes = act.arguments.get("progress_notes")
     return notes.strip() if isinstance(notes, str) and notes.strip() else None
+
+# Frontier + orchestrator (--mode orchestrated): one model takes every step, and writes its own notes.
+SOLO_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": TOOL_NAME,
+            "description": TOOLS[0]["function"]["description"],
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "The Python code for your next step."},
+                    "progress_notes": PLANNER_NOTES_TOOLS[0]["function"]["parameters"]["properties"]["progress_notes"],
+                },
+                "required": ["code", "progress_notes"],
+            },
+        },
+    },
+    PLANNER_NOTES_TOOLS[1],   # get_step_output
+]

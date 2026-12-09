@@ -36,7 +36,7 @@ if os.name == "nt" and not sys.flags.utf8_mode:
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from score.agents import run_score, run_single  # noqa: E402
+from score.agents import run_compacting, run_orchestrated, run_score, run_single  # noqa: E402
 from score.llm import QuotaExhausted, RequestTooLarge, build_client  # noqa: E402
 
 
@@ -69,10 +69,11 @@ def done_task_ids(results_path: Path) -> set[str]:
     return {t for t, row in latest.items() if row.get("end_reason") != "error" and not row.get("eval_error")}
 
 
-def make_env(task_id: str, run_name: str, max_steps: int):
+def make_env(task_id: str, run_name: str, max_steps: int, pagination_hint: bool = True):
     from score.env import AppWorldEnv
 
-    return AppWorldEnv(task_id=task_id, experiment_name=f"score_{run_name}", max_steps=max_steps)
+    return AppWorldEnv(task_id=task_id, experiment_name=f"score_{run_name}", max_steps=max_steps,
+                       pagination_hint=pagination_hint)
 
 
 def window_stats(windows: list[dict]) -> dict:
@@ -90,6 +91,8 @@ def window_stats(windows: list[dict]) -> dict:
         "pct_declared": round(sum(1 for w in windows if w.get("k_source") == "declared") / n, 3),
         "pct_stale": round(sum(1 for w in windows if w.get("stale_instructions")) / n, 3),
         "budget_exhausted_windows": sum(1 for w in windows if str(w.get("handback_reason", "")).startswith("budget_exhausted")),
+        "delegated_code_windows": sum(1 for w in windows if w.get("delegated_code")),
+        "lookup_windows": sum(1 for w in windows if w.get("lookup")),
         **retrieval_stats(windows),
     }
 
@@ -114,7 +117,7 @@ def retrieval_stats(windows: list[dict]) -> dict:
 
 def summarise(task_id: str, mode: str, k: int | None, end_reason: str, traj_d: dict, evaluation: dict, error: str | None) -> dict:
     usage = traj_d["usage"]
-    frontier_role = "planner" if mode == "score" else ("frontier" if mode == "frontier" else None)
+    frontier_role = "planner" if mode == "score" else ("frontier" if mode in ("frontier", "orchestrated", "compacting") else None)
     cheap_role = "executor" if mode == "score" else ("executor" if mode == "executor" else None)
     fu = usage.get(frontier_role, {}) if frontier_role else {}
     cu = usage.get(cheap_role, {}) if cheap_role else {}
@@ -124,6 +127,7 @@ def summarise(task_id: str, mode: str, k: int | None, end_reason: str, traj_d: d
         "k": k,
         "planner_view": traj_d.get("planner_view"),
         "dynamic_k": traj_d.get("dynamic_k"),
+        "planner_mode": traj_d.get("planner_mode"),
         "retrieval": traj_d.get("retrieval"),
         "success": evaluation.get("success", False),
         "pass_percentage": evaluation.get("pass_percentage", 0.0),
@@ -137,6 +141,9 @@ def summarise(task_id: str, mode: str, k: int | None, end_reason: str, traj_d: d
         "rejections": len(traj_d.get("rejections", [])),
         **window_stats(traj_d.get("windows", [])),
     }
+    if mode == "compacting":
+        row["compactions"] = traj_d.get("compactions", 0)
+        row["frontier_cache_prefix_est"] = sum(c.get("cache_prefix_est") or 0 for c in traj_d.get("calls", []))
     if "embedder" in usage:   # retrieval's embedding calls (not part of frontier or cheap usage)
         row["embed_calls"] = usage["embedder"].get("calls", 0)
         row["embed_tokens"] = usage["embedder"].get("prompt_tokens", 0)
@@ -151,9 +158,14 @@ def summarise(task_id: str, mode: str, k: int | None, end_reason: str, traj_d: d
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", required=True, choices=["frontier", "executor", "score"])
+    ap.add_argument("--mode", required=True, choices=["frontier", "orchestrated", "compacting", "executor", "score"],
+                    help="frontier: frontier model alone | orchestrated: frontier model inside the orchestrator, no executor | "
+                         "compacting: frontier model alone with industry-style context management (masked old outputs + summarizing) | "
+                         "executor: cheap model alone | score: planner + executor")
     ap.add_argument("--run-name", required=True, help="folder name under runs/")
     ap.add_argument("--k", type=int, help="score mode: k_default (the fixed k with --static-k, else the fallback when the planner declares none)")
+    ap.add_argument("--delegate-only", action="store_true",
+                    help="score mode: the planner runs code only in its first investigation turns, then only assigns work")
     ap.add_argument("--retrieval", action="store_true", help="score mode: build executor briefings with the per-task retriever (score/memory.py)")
     ap.add_argument("--static-k", action="store_true", help="score mode: ignore the planner's EXECUTOR_STEPS and always grant k_default")
     ap.add_argument("--view", choices=["notes", "full"], help="planner view (score mode); overrides config")
@@ -176,12 +188,14 @@ def main() -> None:
         cfg["score"]["dynamic_k"] = False
     if args.retrieval:
         cfg.setdefault("retrieval", {})["enabled"] = True
+    if args.delegate_only:
+        cfg["score"]["planner_mode"] = "delegate_only"
     verbose = not args.quiet
 
     k = int(cfg["score"].get("k_default", cfg["score"].get("k", 3))) if args.mode == "score" else None
     dynamic_k = bool(cfg["score"].get("dynamic_k", True)) if args.mode == "score" else None
     planner = executor = None
-    if args.mode in ("frontier", "score"):
+    if args.mode in ("frontier", "orchestrated", "compacting", "score"):
         planner = build_client("planner" if args.mode == "score" else "frontier", cfg["models"]["planner"], cfg["providers"], verbose)
     if args.mode in ("executor", "score"):
         executor = build_client("executor", cfg["models"]["executor"], cfg["providers"], verbose)
@@ -210,7 +224,7 @@ def main() -> None:
 
     for n, task_id in enumerate(todo, 1):
         print(f"\n[{n}/{len(todo)}] task {task_id}")
-        env = make_env(task_id, args.run_name, cfg["run"]["max_steps"])
+        env = make_env(task_id, args.run_name, cfg["run"]["max_steps"], bool(cfg["run"].get("pagination_hint", True)))
         if verbose:
             print(f"  Task: {env.instruction}")
         error = None
@@ -218,6 +232,10 @@ def main() -> None:
         try:
             if args.mode == "frontier":
                 end_reason, traj, extra = run_single(env, planner, cfg, role="frontier", verbose=verbose)
+            elif args.mode == "orchestrated":
+                end_reason, traj, extra = run_orchestrated(env, planner, cfg, verbose=verbose)
+            elif args.mode == "compacting":
+                end_reason, traj, extra = run_compacting(env, planner, cfg, verbose=verbose)
             elif args.mode == "executor":
                 end_reason, traj, extra = run_single(env, executor, cfg, role="executor", verbose=verbose)
             else:
@@ -247,8 +265,10 @@ def main() -> None:
 
         traj_d = traj.to_dict()
         traj_d.update({"end_reason": end_reason, "error": error, "evaluation": evaluation, **extra,
-                       "planner_view": cfg["score"].get("planner_view", "full") if args.mode == "score" else None,
+                       "planner_view": (cfg["score"].get("planner_view", "full") if args.mode == "score"
+                                        else "notes" if args.mode == "orchestrated" else None),
                        "dynamic_k": dynamic_k,
+                       "planner_mode": cfg["score"].get("planner_mode", "act") if args.mode == "score" else None,
                        "retrieval": bool((cfg.get("retrieval") or {}).get("enabled")) if args.mode == "score" else None})
         (out_dir / f"{task_id}.json").write_text(json.dumps(traj_d, indent=1), encoding="utf-8")
         row = summarise(task_id, args.mode, k, end_reason, traj_d, evaluation, error)

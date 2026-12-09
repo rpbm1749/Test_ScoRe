@@ -268,7 +268,7 @@ def test_run_py_end_to_end(tmp_path, monkeypatch):
     planner = ScriptedLLM("planner", [plan("a=1"), code("apis.supervisor.complete_task(answer=1)")] * 2)
     executor = ScriptedLLM("executor", [code("b=1"), "HANDBACK: done"] * 2)
     monkeypatch.setattr(runmod, "ROOT", tmp_path)
-    monkeypatch.setattr(runmod, "make_env", lambda task_id, run_name, max_steps: FakeEnv(max_steps))
+    monkeypatch.setattr(runmod, "make_env", lambda task_id, run_name, max_steps, *a: FakeEnv(max_steps))
     monkeypatch.setattr(runmod, "build_client", lambda role, *a, **k: planner if role in ("planner", "frontier") else executor)
     (tmp_path / "config.yaml").write_text((ROOT / "config.yaml").read_text())
     monkeypatch.setattr(sys, "argv", ["run.py", "--mode", "score", "--k", "2", "--run-name", "t", "--task-ids", "t1", "t2", "--quiet"])

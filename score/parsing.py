@@ -85,6 +85,18 @@ def declared_k(instructions: str | None) -> int | None:
         return None
 
 
+_LOOKUP = re.compile(r"^\s*\**\s*LOOKUP\s*\**\s*:\s*(.*)$", re.IGNORECASE | re.MULTILINE)
+
+
+def lookup_line(instructions: str | None) -> str:
+    """The planner's LOOKUP line (delegate-only mode), or ""."""
+    if not instructions:
+        return ""
+    m = _LOOKUP.search(instructions)
+    text = m.group(1).strip() if m else ""
+    return "" if text.lower() in ("", "none", "-", "n/a", "<optional>") else text
+
+
 def extract_dynamic_k(instructions: str | None, k_default: int, k_min: int, k_max: int) -> int:
     """Parse EXECUTOR_STEPS: N from the planner's instruction block.
 

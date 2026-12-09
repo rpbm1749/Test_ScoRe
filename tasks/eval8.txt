@@ -1,0 +1,14 @@
+# Evaluation task set (8 tasks). Chosen by rule, not by hand:
+#   AppWorld test_normal split (never used while developing ScoRe), difficulty 2-3,
+#   one task per scenario, shuffled with seed 0, then the first 5 difficulty-3 and the
+#   first 3 difficulty-2 tasks in that order.
+# difficulty 3
+042a9fc_1
+8ce6779_1
+652485c_1
+90adc3f_1
+986aa4e_1
+# difficulty 2
+325d6ec_1
+634f342_1
+ffe6d5e_1

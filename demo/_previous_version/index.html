@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>ScoRe — Execution Animation</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div id="root" class="score-page-container">
+    
+    <!-- 1. Pure, Minimal Header -->
+    <header class="score-header">
+      <h1 class="score-title">ScoRe</h1>
+      <p class="score-subtitle">Semantic Caching &amp; Cost-Aware Routing for Agentic LLM Systems</p>
+      <div class="score-task-query">
+        <span>“Add a comment, 'Thank you!', to all the Venmo payments I received from my coworkers in the last 5 days.”</span>
+      </div>
+    </header>
+
+    <!-- 2. Main Stage: Three Entities in Shared Space -->
+    <main class="score-stage">
+      
+      <!-- Left Entity: PLANNER (Smaller, Expensive LLM) -->
+      <section class="entity-box entity-planner" id="planner-entity">
+        <div class="entity-avatar planner-glow">
+          <span class="entity-icon">🧠</span>
+          <div class="entity-pulse-ring"></div>
+        </div>
+        <div class="entity-name">Planner</div>
+        <div class="entity-desc">Frontier Model</div>
+        <div class="entity-role">Strategic Planning</div>
+      </section>
+
+      <!-- Conduit 1: Planner <-> Orchestrator -->
+      <div class="conduit conduit-po">
+        <div class="conduit-line" id="conduit-po-line">
+          <div class="conduit-spark" id="spark-po"></div>
+        </div>
+      </div>
+
+      <!-- Center Entity: ORCHESTRATOR (Larger Visual Space, Active State & Context Core) -->
+      <section class="entity-box entity-orchestrator" id="orchestrator-entity">
+        <!-- Top Context Capsule (History Shortening / Pruning) -->
+        <div class="orch-context-capsule">
+          <div class="capsule-label-row">
+            <span class="capsule-title">Working Context</span>
+            <span class="capsule-tokens" id="capsule-tokens">1.4K tokens</span>
+          </div>
+          <div class="capsule-track">
+            <div class="capsule-bar" id="capsule-bar" style="width: 30%"></div>
+          </div>
+          <span class="capsule-subtext" id="capsule-subtext">Bounded History · Notes View</span>
+        </div>
+
+        <!-- Central Avatar Core -->
+        <div class="entity-avatar orch-glow" id="orch-avatar">
+          <span class="entity-icon">⚙️</span>
+          <div class="entity-pulse-ring"></div>
+          <div class="shield-ring" id="shield-ring" style="display: none;"></div>
+        </div>
+        <div class="entity-name">Orchestrator</div>
+        <div class="entity-desc">Deterministic Runtime</div>
+
+        <!-- Active Operation Badge -->
+        <div class="orch-action-badge" id="orch-action-badge">
+          <span class="action-pulse-dot"></span>
+          <span class="action-text" id="orch-action-text">Initializing runtime state...</span>
+        </div>
+
+        <!-- Dynamic Step Budget (k) Pips Indicator -->
+        <div class="orch-budget-indicator">
+          <span class="budget-label" id="budget-label">Budget Standby</span>
+          <div class="budget-pips-row" id="budget-pips-row">
+            <span class="budget-idle-line"></span>
+          </div>
+        </div>
+
+        <!-- Living Persistent State Heap Atmosphere -->
+        <div class="orchestrator-state-atmosphere" id="orch-atmosphere">
+          <!-- Docked variables appear here -->
+        </div>
+      </section>
+
+      <!-- Conduit 2: Orchestrator <-> Executor -->
+      <div class="conduit conduit-oe">
+        <div class="conduit-line" id="conduit-oe-line">
+          <div class="conduit-spark" id="spark-oe"></div>
+        </div>
+      </div>
+
+      <!-- Right Entity: EXECUTOR (Smaller, Cheap LLM) -->
+      <section class="entity-box entity-executor" id="executor-entity">
+        <div class="entity-avatar exec-glow">
+          <span class="entity-icon">⚡</span>
+          <div class="entity-pulse-ring"></div>
+        </div>
+        <div class="entity-name">Executor</div>
+        <div class="entity-desc">Cheap Model</div>
+        <div class="entity-role">Tool Execution</div>
+      </section>
+
+      <!-- 3. The Traveling Message (Visual Focus with Rich Payload) -->
+      <div class="traveling-message-wrapper" id="traveling-msg">
+        <div class="traveling-bubble" id="traveling-bubble">
+          <div class="bubble-header">
+            <span class="bubble-sender" id="msg-sender">PLANNER</span>
+            <span class="bubble-arrow">→</span>
+            <span class="bubble-receiver" id="msg-receiver">ORCHESTRATOR</span>
+            <span class="bubble-badge" id="bubble-badge">SUBGOAL DIRECTIVE</span>
+          </div>
+          <div class="bubble-text" id="msg-text">Loading execution trace...</div>
+          <div class="bubble-payload-card" id="bubble-payload-card">
+            <!-- Rich payload rows rendered here -->
+          </div>
+        </div>
+      </div>
+
+    </main>
+
+    <!-- 4. Minimal, Unobtrusive Floating Controls at Bottom -->
+    <footer class="score-controls-bar">
+      <div class="controls-pill">
+        <button class="ctrl-btn" id="btn-restart" title="Restart (Home)">⏮</button>
+        <button class="ctrl-btn" id="btn-prev" title="Previous (←)">◀</button>
+        <button class="ctrl-btn play-btn" id="btn-play" title="Play / Pause (Space)">⏸</button>
+        <button class="ctrl-btn" id="btn-next" title="Next (→)">▶</button>
+        <div class="controls-divider"></div>
+        <button class="speed-pill-btn" id="btn-speed" title="Toggle Speed">1.0×</button>
+        <span class="progress-label" id="progress-indicator">1 / 24</span>
+      </div>
+    </footer>
+
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

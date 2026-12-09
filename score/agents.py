@@ -2,9 +2,19 @@
 
 run_single   - ReAct with one model. Used for both baselines:
                frontier-only (frontier model every step) and executor-only (cheap model every step).
+run_orchestrated - the frontier model alone, but inside the orchestrator: every turn's prompt is rebuilt
+               (its notes, a step log, the variables, the API reference, its last output) instead of
+               one growing conversation. Isolates what the orchestrator adds, without the executor.
+run_compacting - the frontier model alone in one growing conversation, managed the way common agent
+               frameworks do it: old tool outputs are masked (only the last few stay in full) and the
+               history is summarized once a call's prompt passes a size limit. The "industry-style"
+               baseline to compare the orchestrator against.
 run_score    - ScoRe: the planner takes one step and writes an instruction block,
                then the executor takes up to k steps, then control returns to the planner.
                k is either fixed (score.dynamic_k: false) or declared by the planner per window.
+               score.planner_mode: act (default, v7) lets the planner run a step every turn;
+               delegate_only lets it run code only in its first score.investigation_turns turns, then
+               only assign work (finishing with complete_task is the one exception).
 
 All three return (end_reason, Trajectory, extra_info). Evaluation happens in run.py.
 """
@@ -15,6 +25,7 @@ from typing import Any
 
 from . import prompts as P
 from .actions import (
+    SOLO_TOOLS,
     EXECUTOR_RETRIEVAL_TOOLS,
     FETCH_TOOL_NAME,
     SEARCH_TOOL_NAME,
@@ -33,6 +44,7 @@ from .memory import build_memory, names_loaded
 from .parsing import (
     calls_complete_task,
     declared_k,
+    lookup_line,
     extract_handback,
     is_error_output,
     truncate,
@@ -140,6 +152,194 @@ def _single_loop(env, llm, role, messages, traj, max_chars, max_no_code, verbose
         messages.extend(observation_messages(act, shown))
 
 
+# =============================================================================== compacting baseline
+def run_compacting(env: Any, llm: LLMClient, cfg: dict[str, Any], verbose: bool = True) -> tuple[str, Trajectory, dict]:
+    run_cfg = cfg["run"]
+    ccfg = cfg.get("compacting") or {}
+    traj = Trajectory(env.task_id, mode="compacting", k=None)
+    first = P.REACT_PROMPT.format(guide=P.APPWORLD_GUIDE, task_line=_task_line(env))
+    try:
+        return _compacting_loop(
+            env, llm, traj, first, run_cfg["max_output_chars"], run_cfg["max_no_code_retries"],
+            int(run_cfg.get("max_rejections_in_a_row", 3)), int(ccfg.get("keep_last_outputs", 5)),
+            int(ccfg.get("compact_at_tokens", 8000)), int(run_cfg.get("max_calls", 4 * run_cfg["max_steps"])), verbose)
+    except Exception as e:
+        raise _attach(e, traj)
+
+
+def _masked(messages: list[dict], obs_idx: list[int], keep_last: int) -> list[dict]:
+    """What is sent: the full conversation, except outputs older than the last `keep_last` steps are
+    replaced by a one-line note (the stored conversation keeps them, for the summary)."""
+    old = set(obs_idx[:-keep_last]) if keep_last > 0 else set(obs_idx)
+    out = []
+    for i, m in enumerate(messages):
+        if i in old:
+            n = len(str(m.get("content", "")).splitlines())
+            out.append({**m, "content": P.MASKED_OUTPUT.format(lines=n)})
+        else:
+            out.append(m)
+    return out
+
+
+def _prefix_estimate(sent: list[dict], prev: list[dict] | None, prompt_tokens: int) -> int:
+    """Prompt tokens a provider's prefix cache could reuse: the messages identical to the previous
+    request, from the start, as a share of this prompt (by characters)."""
+    if not prev or not prompt_tokens:
+        return 0
+    import json as _json
+    sizes = [len(_json.dumps(m, sort_keys=True, default=str)) for m in sent]
+    same = 0
+    for a, b in zip(sent, prev):
+        if _json.dumps(a, sort_keys=True, default=str) != _json.dumps(b, sort_keys=True, default=str):
+            break
+        same += 1
+    total = sum(sizes) or 1
+    return round(prompt_tokens * sum(sizes[:same]) / total)
+
+
+def _compacting_loop(env, llm, traj, first, max_chars, max_no_code, max_rejects, keep_last, compact_at, max_calls, verbose):
+    messages: list[dict] = [{"role": "user", "content": first}]
+    obs_idx: list[int] = []          # positions of step outputs in `messages`
+    prev_sent: list[dict] | None = None
+    no_code = rejects = calls = 0
+    steps_at_compaction = -1
+    compactions = 0
+    while True:
+        if env.completed():
+            return "completed", traj, {"compactions": compactions}
+        if env.out_of_steps:
+            return "max_steps", traj, {"compactions": compactions}
+        if calls >= max_calls:
+            return "max_calls", traj, {"compactions": compactions}
+        # compaction: the last prompt passed the limit, and something happened since the last compaction
+        last_prompt = traj.calls[-1].usage.get("prompt_tokens", 0) if traj.calls else 0
+        if last_prompt > compact_at and env.steps > steps_at_compaction and messages[-1]["role"] != "assistant":
+            sent = _masked(messages, obs_idx, keep_last) + [{"role": "user", "content": P.COMPACT_REQUEST}]
+            res = llm.chat(sent, tools=TOOLS)
+            calls += 1
+            traj.add_call("frontier", res.usage, None, produced_code=False, note="compaction", reasoning=res.reasoning)
+            traj.calls[-1].cache_prefix_est = _prefix_estimate(sent, prev_sent, res.usage.prompt_tokens)
+            summary = (res.content or "").strip() or (res.reasoning or "").strip() or _step_log(traj)
+            messages = [{"role": "user", "content": first + P.COMPACT_RESUME.format(
+                summary=summary, steps_used=env.steps, max_steps=env.max_steps)}]
+            obs_idx = []
+            prev_sent = None             # the new conversation shares only the first message's prefix
+            steps_at_compaction = env.steps
+            compactions += 1
+            _log(verbose, f"  [frontier] compacted the history ({last_prompt} prompt tokens > {compact_at})")
+            continue
+        sent = _masked(messages, obs_idx, keep_last)
+        res = llm.chat(sent, tools=TOOLS)
+        calls += 1
+        act = parse_action(res)
+        code = act.code
+        traj.add_call("frontier", res.usage, None, produced_code=bool(code), note=_call_note(res, act), reasoning=res.reasoning)
+        traj.calls[-1].cache_prefix_est = _prefix_estimate(sent, prev_sent, res.usage.prompt_tokens)
+        prev_sent = sent + [act.assistant_message]
+        messages.append(act.assistant_message)
+        if not code:
+            no_code += 1
+            _log(verbose, f"  [frontier] no code ({no_code}/{max_no_code})")
+            if no_code >= max_no_code:
+                return "no_code", traj, {"compactions": compactions}
+            messages.extend(nudge_messages(act, P.NO_CODE_NUDGE))
+            continue
+        no_code = 0
+        if _rejected(env, code, act, messages, traj, "frontier", None, rejects, max_rejects, verbose):
+            rejects += 1
+            continue
+        rejects = 0
+        output = env.execute(code)
+        shown = truncate(output, max_chars)
+        traj.add_step(StepRecord(env.steps, "frontier", None, act.thought, code, output, shown, is_error_output(output)))
+        _log(verbose, f"  step {env.steps:>2} [frontier+compact] {_short(code)}{'  -> ERROR' if is_error_output(output) else ''}")
+        obs = observation_messages(act, shown)
+        obs_idx.append(len(messages))
+        messages.extend(obs)
+
+
+# =============================================================================== frontier + orchestrator
+def run_orchestrated(env: Any, llm: LLMClient, cfg: dict[str, Any], verbose: bool = True) -> tuple[str, Trajectory, dict]:
+    traj = Trajectory(env.task_id, mode="orchestrated", k=None)
+    gstate = GlobalState(task_line=_task_line(env))
+    gstate.view = "notes"
+    try:
+        return _orchestrated_loop(env, llm, cfg, traj, gstate, verbose)
+    except Exception as e:
+        raise _attach(e, traj)
+
+
+def _orchestrated_loop(env, llm, cfg, traj, gstate, verbose):
+    run_cfg = cfg["run"]
+    max_chars = run_cfg["max_output_chars"]
+    max_no_code = run_cfg["max_no_code_retries"]
+    max_rejects = int(run_cfg.get("max_rejections_in_a_row", 3))
+    max_fetches = int(cfg.get("score", {}).get("max_fetches_per_turn", 3))
+    max_calls = int(run_cfg.get("max_calls", 4 * run_cfg["max_steps"]))   # safety net: never loop forever
+    last = P.PLANNER_FIRST_TURN_NOTE
+    messages: list | None = None
+    no_code = rejects = fetches = calls = 0
+    while True:
+        if env.completed():
+            return "completed", traj, {}
+        if env.out_of_steps:
+            return "max_steps", traj, {}
+        if calls >= max_calls:
+            return "max_calls", traj, {}
+        if messages is None:   # a new turn: rebuild the whole prompt
+            warning = P.SOLO_LAST_STEP if env.steps >= env.max_steps - 1 else ""
+            turn = P.SOLO_TURN.format(
+                notes=gstate.notes or "(none yet)",
+                step_log=_step_log(traj),
+                state=gstate.shared.state_text(env),
+                reference=gstate.shared.reference_text(),
+                last=last,
+                steps_used=env.steps,
+                max_steps=env.max_steps,
+                warning=warning,
+            )
+            messages = [{"role": "user", "content": P.SOLO_PROMPT.format(guide=P.APPWORLD_GUIDE, task_line=gstate.task_line)
+                         + "\n\n" + turn}]
+            fetches = 0
+        res = llm.chat(messages, tools=SOLO_TOOLS)
+        calls += 1
+        act = parse_action(res)
+        if act.via_tool and act.tool_name == FETCH_TOOL_NAME:
+            fetches += 1
+            reply = _fetch(traj, act, max_chars) if fetches <= max_fetches else P.FETCH_LIMIT
+            traj.add_call("frontier", res.usage, None, produced_code=False,
+                          note=f"fetch:{act.arguments.get('step')}", reasoning=res.reasoning)
+            messages.append(act.assistant_message)
+            messages.extend(observation_messages(act, reply))
+            continue
+        code = act.code
+        notes = planner_notes(act)
+        if notes:
+            gstate.notes = notes
+        note = _call_note(res, act) or ("" if (notes or not code) else "no_notes")
+        traj.add_call("frontier", res.usage, None, produced_code=bool(code), note=note, reasoning=res.reasoning)
+        messages.append(act.assistant_message)
+        if not code:
+            no_code += 1
+            _log(verbose, f"  [frontier] no code ({no_code}/{max_no_code})")
+            if no_code >= max_no_code:
+                return "no_code", traj, {}
+            messages.extend(nudge_messages(act, P.SOLO_NO_CODE_NUDGE))
+            continue
+        no_code = 0
+        if _rejected(env, code, act, messages, traj, "frontier", None, rejects, max_rejects, verbose):
+            rejects += 1
+            continue
+        rejects = 0
+        output = env.execute(code)
+        gstate.shared.record_step(env, code, output)
+        shown = truncate(output, max_chars)
+        traj.add_step(StepRecord(env.steps, "frontier", None, act.thought, code, output, shown, is_error_output(output)))
+        _log(verbose, f"  step {env.steps:>2} [frontier+orch] {_short(code)}{'  -> ERROR' if is_error_output(output) else ''}")
+        last = P.PLANNER_NOTES_OWN_STEP.format(step=env.steps, code=code, output=shown)
+        messages = None   # next turn starts from a fresh prompt
+
+
 # =============================================================================== ScoRe
 def _planner_turn(
     env: Any, planner: LLMClient, gstate: GlobalState, traj: Trajectory, window: int, cfg: dict[str, Any], verbose: bool
@@ -179,12 +379,18 @@ def _planner_turn(
             note = (note + " no_notes").strip()
         traj.add_call("planner", res.usage, window, produced_code=bool(code), note=note, reasoning=res.reasoning)
         gstate.planner_messages.append(act.assistant_message)
+        if code and _in_delegation_phase(gstate, window) and not calls_complete_task(code):
+            # Delegation phase: the planner doesn't run code; it becomes part of the executor's task.
+            gstate.pending_delegated_code = code
+            traj.calls[-1].note = (traj.calls[-1].note + " delegated_code").strip()
+            _log(verbose, f"  [planner  w{window}] code passed to the executor (delegation phase): {_short(code)}")
+            code = ""
         if code and not env.out_of_steps and _rejected(
             env, code, act, gstate.planner_messages, traj, "planner", window, rejects, max_rejects, verbose
         ):
             rejects += 1
             continue
-        if instructions or code:
+        if instructions or code or gstate.pending_delegated_code:
             break
         failures += 1
         _log(verbose, f"  [planner] reply had no instructions or code ({failures}/{max_no_code})")
@@ -194,7 +400,8 @@ def _planner_turn(
 
     if not code:
         if act.via_tool:  # a tool call with empty code still needs an answer
-            gstate.planner_messages.extend(observation_messages(act, P.EMPTY_CODE))
+            gstate.planner_messages.extend(observation_messages(
+                act, P.CODE_DELEGATED if gstate.pending_delegated_code else P.EMPTY_CODE))
         return instructions, "", "(the planner took no step this turn)", False, None
     if env.out_of_steps:
         return instructions, code, "", False, "max_steps"
@@ -218,6 +425,16 @@ def _remember_step(gstate: GlobalState, env: Any, actor: str, window: int | None
     if gstate.memory is None:
         return
     gstate.memory.record_step(env, env.steps, actor, window, thought, code, output, is_error_output(output))
+
+
+def _planner_head(gstate: GlobalState, k: int, k_min: int, k_max: int) -> str:
+    template = P.PLANNER_DELEGATE_PROMPT if gstate.planner_mode == "delegate_only" else P.PLANNER_PROMPT
+    return template.format(guide=P.APPWORLD_GUIDE, k=k, k_min=k_min, k_max=k_max, task_line=gstate.task_line,
+                           retrieval_note=_retrieval_note(gstate), inv_turns=gstate.investigation_turns)
+
+
+def _in_delegation_phase(gstate: GlobalState, window: int) -> bool:
+    return gstate.planner_mode == "delegate_only" and window > gstate.investigation_turns
 
 
 def _retrieval_note(gstate: GlobalState) -> str:
@@ -428,8 +645,7 @@ def _since_last_turn(lstate: LocalState, planner_step: int | None, reason: str, 
 
 def _notes_view_messages(gstate: GlobalState, traj: Trajectory, k: int, k_min: int, k_max: int, env: Any) -> list[dict[str, str]]:
     """Notes view: build the planner's whole prompt from scratch for this turn."""
-    head = P.PLANNER_PROMPT.format(guide=P.APPWORLD_GUIDE, k=k, k_min=k_min, k_max=k_max, task_line=gstate.task_line,
-                                   retrieval_note=_retrieval_note(gstate))
+    head = _planner_head(gstate, k, k_min, k_max)
     turn = P.PLANNER_NOTES_TURN.format(
         notes=gstate.notes or "(none yet)",
         step_log=_step_log(traj),
@@ -452,18 +668,15 @@ def run_score(env: Any, planner: LLMClient, executor: LLMClient, cfg: dict[str, 
     gstate.view = str(score_cfg.get("planner_view", "full"))
     if gstate.view not in ("full", "notes"):
         raise ValueError(f"score.planner_view must be 'full' or 'notes', not {gstate.view!r}")
+    gstate.planner_mode = str(score_cfg.get("planner_mode", "act"))
+    if gstate.planner_mode not in ("act", "delegate_only"):
+        raise ValueError(f"score.planner_mode must be 'act' or 'delegate_only', not {gstate.planner_mode!r}")
+    gstate.investigation_turns = int(score_cfg.get("investigation_turns", 2))
     # Retrieval: a fresh memory for this task only (nothing is kept between tasks).
     gstate.memory = build_memory(cfg, on_usage=lambda u: traj.add_call("embedder", u, None, False, "embed"))
     gstate.planner_messages = [{
         "role": "user",
-        "content": P.PLANNER_PROMPT.format(
-            guide=P.APPWORLD_GUIDE,
-            k=k_default,
-            k_min=k_min,
-            k_max=k_max,
-            task_line=gstate.task_line,
-            retrieval_note=_retrieval_note(gstate),
-        ) + "\n\n" + P.PLANNER_FIRST_TURN_NOTE,
+        "content": _planner_head(gstate, k_default, k_min, k_max) + "\n\n" + P.PLANNER_FIRST_TURN_NOTE,
     }]
 
     try:
@@ -488,6 +701,7 @@ def _windows_info(gstate: GlobalState) -> dict:
                 "k_source": w.k_source,
                 "stale_instructions": w.stale_instructions,
                 **({"retrieval": w.retrieval} if w.retrieval is not None else {}),
+                **({"phase": w.phase, "delegated_code": w.delegated_code, "lookup": w.lookup} if w.phase else {}),
             }
             for w in gstate.windows
         ]
@@ -498,6 +712,7 @@ def _score_loop(env, planner, executor, cfg, verbose, k_default, k_min, k_max, d
     window = 0
     last_instructions = "(none yet)"
     end_reason = ""
+    max_windows = int(cfg["run"].get("max_windows", 2 * cfg["run"]["max_steps"]))   # safety net
     while True:
         if env.completed():
             end_reason = "completed"
@@ -505,12 +720,28 @@ def _score_loop(env, planner, executor, cfg, verbose, k_default, k_min, k_max, d
         if env.out_of_steps:
             end_reason = "max_steps"
             break
+        if window >= max_windows:
+            end_reason = "max_windows"
+            break
         window += 1
         if gstate.view == "notes":
             gstate.planner_messages = _notes_view_messages(gstate, traj, k_default, k_min, k_max, env)
+        phase = ""
+        if gstate.planner_mode == "delegate_only":
+            phase = "delegate" if _in_delegation_phase(gstate, window) else "investigate"
+            note = (P.PHASE_DELEGATION if phase == "delegate"
+                    else P.PHASE_INVESTIGATION.format(n=window, total=gstate.investigation_turns))
+            gstate.planner_messages[-1] = {**gstate.planner_messages[-1],
+                                           "content": gstate.planner_messages[-1]["content"] + note}
+        gstate.pending_delegated_code = ""
         instructions, code, p_output, in_tool, stop = _planner_turn(env, planner, gstate, traj, window, cfg, verbose)
+        if gstate.pending_delegated_code:
+            instructions = (instructions or "SUBGOAL: run the planner's code below and print its results") + \
+                P.DELEGATED_CODE_SECTION.format(code=gstate.pending_delegated_code)
         wrec = WindowRecord(window=window, instructions=instructions, planner_step=env.steps if code else None,
-                            notes=gstate.notes if gstate.view == "notes" else None)
+                            notes=gstate.notes if gstate.view == "notes" else None, phase=phase,
+                            delegated_code=bool(gstate.pending_delegated_code), lookup=lookup_line(instructions))
+        gstate.pending_delegated_code = ""
         gstate.windows.append(wrec)
         if stop:
             end_reason = stop
@@ -531,7 +762,10 @@ def _score_loop(env, planner, executor, cfg, verbose, k_default, k_min, k_max, d
         # Resolve this window's executor budget.
         raw_k = declared_k(last_instructions)
         wrec.declared_k = raw_k
-        if dynamic and raw_k is not None:
+        if gstate.planner_mode == "delegate_only" and raw_k == 0:
+            window_k = 0                      # a lookup-only turn: the executor doesn't run
+            wrec.k_source = "lookup_only"
+        elif dynamic and raw_k is not None:
             window_k = max(k_min, min(k_max, raw_k))
             wrec.k_source = "declared"
         else:
@@ -543,7 +777,7 @@ def _score_loop(env, planner, executor, cfg, verbose, k_default, k_min, k_max, d
         if window_k > 0:
             reason = _executor_window(env, executor, gstate, lstate, traj, window_k, cfg, verbose)
         else:
-            reason = "k=0 (no executor)"
+            reason = "lookup only (no executor window)" if wrec.k_source == "lookup_only" else "k=0 (no executor)"
         wrec.executor_steps = [s.step for s in lstate.step_records]
         wrec.handback_reason = reason
         if gstate.memory is not None:
