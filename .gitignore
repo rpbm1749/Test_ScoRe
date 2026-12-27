@@ -8,3 +8,4 @@ data/
 experiments/
 # experiment results (remove this line if you want to commit results)
 runs/
+docs/
